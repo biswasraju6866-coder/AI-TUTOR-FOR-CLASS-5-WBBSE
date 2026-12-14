@@ -1,0 +1,6 @@
+{
+  "name": "Aalo — Class 5 WBBSE AI Tutor",
+  "description": "Interactive multilingual AI study companion with a speaking iridescent orb avatar for West Bengal Board (WBBSE) Class 5 students, featuring step-by-step chapter lessons, math visualizers, quizzes, and textbook uploads.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
