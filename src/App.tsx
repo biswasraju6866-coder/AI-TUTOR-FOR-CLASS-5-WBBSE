@@ -141,9 +141,17 @@ export default function App() {
     initialPrefs.voiceAnalysis
   );
 
-  // Modals / Overlays
-  const [showWakeOverlay, setShowWakeOverlay] = useState(true);
+  // Modals / Overlays — don't keep flashing full-screen wake modal on installed standalone app relaunches
+  const [showWakeOverlay, setShowWakeOverlay] = useState(() => {
+    try {
+      const dismissed = sessionStorage.getItem('aalo_wake_dismissed') === '1';
+      return !dismissed;
+    } catch {
+      return true;
+    }
+  });
   const [showVoiceStudio, setShowVoiceStudio] = useState(false);
+  const lastToggleAtRef = useRef<number>(0);
 
   // Dynamically resolved Smart Routine (each slot points to next uncompleted chapter!)
   const resolvedRoutine = useMemo(
@@ -578,8 +586,21 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [memory.studentName, languageId]);
 
-  // Wake Up Aalo Live Tutor (saves name if entered on overlay!)
+  const dismissWakeOverlay = useCallback(() => {
+    try {
+      sessionStorage.setItem('aalo_wake_dismissed', '1');
+    } catch {
+      // ignore
+    }
+    setShowWakeOverlay(false);
+  }, []);
+
+  // Wake Up Aalo Live Tutor (debounced so rapid taps never toggle ON then OFF!)
   const handleWakeUpLiveTutor = async () => {
+    const now = Date.now();
+    if (now - lastToggleAtRef.current < 800) return;
+    lastToggleAtRef.current = now;
+
     const cleanName = wakeNameInput.trim();
     if (cleanName && cleanName !== memory.studentName) {
       setMemory((prev) => ({
@@ -588,16 +609,20 @@ export default function App() {
         lastActiveDate: new Date().toISOString().slice(0, 10),
       }));
     }
-    setShowWakeOverlay(false);
+    dismissWakeOverlay();
     stopFallbackSpeaking();
     await liveTutor.connect(buildLiveConfig({ name: cleanName || memory.studentName }));
   };
 
   const handleToggleLive = async () => {
-    if (liveTutor.isLive || liveTutor.isConnecting) {
+    const now = Date.now();
+    if (now - lastToggleAtRef.current < 800) return;
+    lastToggleAtRef.current = now;
+
+    if (liveTutor.isLive || liveTutor.isConnecting || liveTutor.isReconnecting) {
       liveTutor.disconnect();
     } else {
-      setShowWakeOverlay(false);
+      dismissWakeOverlay();
       stopFallbackSpeaking();
       await liveTutor.connect(buildLiveConfig());
     }
@@ -966,6 +991,8 @@ export default function App() {
     }
   };
 
+  const isLiveSteady = liveTutor.isLive || liveTutor.isReconnecting;
+
   // Combined Avatar Mood & Real-Time Audio Level
   const avatarMood: AvatarMood =
     liveTutor.isConnecting || isThinking
@@ -974,13 +1001,15 @@ export default function App() {
       ? 'speaking'
       : isCelebrating
       ? 'happy'
-      : liveTutor.isLive && !liveTutor.isMicMuted
+      : isLiveSteady && !liveTutor.isMicMuted
       ? 'listening'
       : 'idle';
 
-  const activeAudioLevel = liveTutor.isLive ? liveTutor.audioLevel : fallbackAudioLevel;
+  const activeAudioLevel = isLiveSteady ? liveTutor.audioLevel : fallbackAudioLevel;
 
-  const bubbleText = liveTutor.isConnecting
+  const bubbleText = liveTutor.isReconnecting
+    ? 'Reconnecting…'
+    : liveTutor.isConnecting
     ? 'Waking up…'
     : liveTutor.isTutorSpeaking || isFallbackSpeaking
     ? 'Speaking live…'
@@ -1063,7 +1092,7 @@ export default function App() {
                   if (cleanName && cleanName !== memory.studentName) {
                     setMemory((prev) => ({ ...prev, studentName: cleanName }));
                   }
-                  setShowWakeOverlay(false);
+                  dismissWakeOverlay();
                 }}
                 className="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
               >
@@ -1131,14 +1160,21 @@ export default function App() {
             <button
               type="button"
               onClick={handleToggleLive}
-              className={`inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-bold text-white rounded-xl shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                liveTutor.isLive
+              disabled={liveTutor.isConnecting && !liveTutor.isReconnecting}
+              className={`inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-bold text-white rounded-xl shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-75 ${
+                isLiveSteady
                   ? 'bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700'
                   : 'bg-gradient-to-r from-violet-600 to-sky-500 hover:from-violet-700 hover:to-sky-600'
               }`}
             >
-              <Radio className={`w-3.5 h-3.5 ${liveTutor.isLive ? 'animate-pulse' : ''}`} />
-              {liveTutor.isLive ? 'Live ON' : 'Wake Up Aalo'}
+              <Radio className={`w-3.5 h-3.5 ${isLiveSteady ? 'animate-pulse' : ''}`} />
+              {liveTutor.isReconnecting
+                ? 'Live · Syncing'
+                : liveTutor.isConnecting
+                ? 'Waking up…'
+                : liveTutor.isLive
+                ? 'Live ON'
+                : 'Wake Up Aalo'}
             </button>
           </div>
         </div>
@@ -1213,8 +1249,8 @@ export default function App() {
           bubbleText={bubbleText}
           studentName={memory.studentName}
           studentMood={memory.studentMood}
-          isLive={liveTutor.isLive}
-          isConnecting={liveTutor.isConnecting}
+          isLive={isLiveSteady}
+          isConnecting={liveTutor.isConnecting && !liveTutor.isReconnecting}
           isMicMuted={liveTutor.isMicMuted}
           micAvailable={liveTutor.micAvailable}
           languageId={languageId}

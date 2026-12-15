@@ -66,10 +66,12 @@ export const FloatingRobotCompanion: React.FC<FloatingRobotCompanionProps> = ({
   });
   const [isDragging, setIsDragging] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
+  const [dockOpen, setDockOpen] = useState(false);
   const [autoRoam, setAutoRoam] = useState(true);
   const [roamIdx, setRoamIdx] = useState(0);
 
   const dragOffsetRef = useRef({ dx: 0, dy: 0 });
+  const pointerStartRef = useRef({ x: 0, y: 0 });
   const movedDuringDragRef = useRef(false);
 
   // Smooth autonomous roaming along the open right edge so Aalo floats naturally without ever blocking text or inputs
@@ -124,6 +126,7 @@ export const FloatingRobotCompanion: React.FC<FloatingRobotCompanionProps> = ({
     if ((e.target as HTMLElement).closest('button')) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     movedDuringDragRef.current = false;
+    pointerStartRef.current = { x: e.clientX, y: e.clientY };
     dragOffsetRef.current = {
       dx: e.clientX - pos.x,
       dy: e.clientY - pos.y,
@@ -133,7 +136,14 @@ export const FloatingRobotCompanion: React.FC<FloatingRobotCompanionProps> = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isDragging) return;
-    movedDuringDragRef.current = true;
+    const dist = Math.hypot(
+      e.clientX - pointerStartRef.current.x,
+      e.clientY - pointerStartRef.current.y
+    );
+    if (dist > 8) {
+      movedDuringDragRef.current = true;
+    }
+    if (!movedDuringDragRef.current) return;
     const nextX = Math.min(
       Math.max(8, e.clientX - dragOffsetRef.current.dx),
       window.innerWidth - 205
@@ -149,7 +159,7 @@ export const FloatingRobotCompanion: React.FC<FloatingRobotCompanionProps> = ({
     if (isDragging) {
       setIsDragging(false);
       if (movedDuringDragRef.current) {
-        // User placed Aalo manually — pause roaming briefly so it stays where dragged
+        // User placed Aalo manually — pause roaming so it stays where dragged
         setAutoRoam(false);
       }
     }
@@ -230,9 +240,19 @@ export const FloatingRobotCompanion: React.FC<FloatingRobotCompanionProps> = ({
       {/* LARGE Floating 3D Pearl-White & Violet Robot (Zero Background Box!) */}
       <div
         onClick={() => {
-          if (!movedDuringDragRef.current) onToggleLive();
+          if (movedDuringDragRef.current) return;
+          // If asleep, tap wakes Aalo up once; if ALREADY Live, tapping only toggles controls (NEVER accidentally turns Live OFF!)
+          if (!isLive && !isConnecting) {
+            onToggleLive();
+          } else {
+            setDockOpen((v) => !v);
+          }
         }}
-        title={isLive ? 'Aalo is Live! Drag to move, click to pause.' : 'Click to Wake Up Aalo Live!'}
+        title={
+          isLive
+            ? 'Aalo is Live! Drag to move, tap to show controls.'
+            : 'Tap to Wake Up Aalo Live!'
+        }
         className={`relative w-[198px] h-[206px] flex items-center justify-center ${
           isDragging ? 'cursor-grabbing scale-105' : 'cursor-grab hover:scale-105'
         } transition-transform duration-300`}
@@ -425,10 +445,10 @@ export const FloatingRobotCompanion: React.FC<FloatingRobotCompanionProps> = ({
         </svg>
       </div>
 
-      {/* Hover-Only Floating Quick Dock (Clean — disappears when not hovering so ZERO clutter!) */}
+      {/* Hover / Tap Floating Quick Dock (Clean — disappears when not active so ZERO clutter!) */}
       <div
         className={`mt-1 flex items-center gap-1 px-2 py-1.5 rounded-2xl bg-white/95 backdrop-blur-md shadow-[0_10px_28px_rgba(30,41,59,0.18)] border border-white transition-all duration-200 ${
-          isHovered || !isLive
+          isHovered || dockOpen || !isLive
             ? 'opacity-100 translate-y-0 pointer-events-auto'
             : 'opacity-0 translate-y-2 pointer-events-none'
         }`}
@@ -497,8 +517,8 @@ export const FloatingRobotCompanion: React.FC<FloatingRobotCompanionProps> = ({
         </button>
       </div>
 
-      {/* Tiny Hover-Only Care Mood Row */}
-      {isHovered && (
+      {/* Tiny Hover/Tap Care Mood Row */}
+      {(isHovered || dockOpen) && (
         <div className="mt-1 flex items-center gap-1 px-2 py-1 rounded-2xl bg-white/95 backdrop-blur-md shadow-md border border-white">
           {(
             [

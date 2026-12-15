@@ -278,6 +278,7 @@ interface LiveStartConfig {
   routineProgressLabel?: string;
   nextRoutineStepLabel?: string;
   resumingFromPrevious?: boolean;
+  skipGreeting?: boolean;
   completedChapters?: string[];
   memoryNotes?: string[];
   timeOfDay?: string;
@@ -360,6 +361,7 @@ async function startServer() {
   wss.on('connection', (clientWs: WebSocket) => {
     let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
     let isClosed = false;
+    let sessionSeq = 0;
 
     // Keep WebSocket alive across reverse proxies so sessions never drop unexpectedly
     const pingTimer = setInterval(() => {
@@ -419,6 +421,7 @@ async function startServer() {
       }
 
       if (msg.type === 'start') {
+        const mySeq = ++sessionSeq;
         if (liveSession) {
           try {
             liveSession.close();
@@ -432,7 +435,7 @@ async function startServer() {
         const chosenVoice = (cfg.voiceName || 'Kore').trim() || 'Kore';
 
         try {
-          liveSession = await liveAi.live.connect({
+          const connectedSession = await liveAi.live.connect({
             model: 'gemini-4-live',
             config: {
               responseModalities: [Modality.AUDIO],
@@ -456,10 +459,11 @@ async function startServer() {
             },
             callbacks: {
               onopen: () => {
+                if (isClosed || mySeq !== sessionSeq) return;
                 safeSend({ type: 'ready' });
               },
               onmessage: async (liveMsg: LiveServerMessage) => {
-                if (isClosed) return;
+                if (isClosed || mySeq !== sessionSeq) return;
                 const sc = liveMsg.serverContent;
 
                 if (sc?.interrupted) {
@@ -490,6 +494,7 @@ async function startServer() {
                   if (call.name === 'show_educational_picture') {
                     const query = (args.query || '').trim();
                     const visuals = query ? await fetchEducationalVisuals([query]) : [];
+                    if (isClosed || mySeq !== sessionSeq) return;
                     if (visuals.length > 0) {
                       safeSend({ type: 'visuals', visuals, query });
                     }
@@ -538,38 +543,55 @@ async function startServer() {
                 }
               },
               onerror: (err: unknown) => {
+                if (isClosed || mySeq !== sessionSeq) return;
                 const { message } = getErrorStatusAndMessage(err);
                 safeSend({ type: 'error', message });
               },
-              onclose: () => {
-                safeSend({ type: 'closed' });
+              onclose: (ev?: { code?: number; reason?: string }) => {
+                if (isClosed || mySeq !== sessionSeq) return;
+                const code = ev?.code ?? 1000;
+                const fatal = code === 1007 || code === 1008 || code === 1003;
+                safeSend({ type: 'closed', code, reason: ev?.reason || '', fatal });
               },
             },
           });
 
-          // Immediately trigger Aalo to greet the child warmly by real name and resume right where they left off!
-          const greetName = cfg.studentName ? ` ${cfg.studentName}` : '';
-          const resumePhrase = cfg.resumingFromPrevious
-            ? `They are returning to continue right where they left off in Routine Day #${cfg.routineCycle || 1} (${cfg.routineProgressLabel || ''}). Mention gently that we are picking up right from where we stopped last time!`
-            : `We are starting ${cfg.routineProgressLabel || 'Routine Day #1'}.`;
-          const nameAsk = cfg.studentName
-            ? `Address them warmly by their real name "${cfg.studentName}" (NEVER say "সোনা"!).`
-            : 'Politely ask their name once so you can always call them by name (NEVER say "সোনা"!).';
+          if (isClosed || mySeq !== sessionSeq) {
+            try {
+              connectedSession.close();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          liveSession = connectedSession;
 
-          liveSession.sendClientContent({
-            turns: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: `The student${greetName} just opened their Class 5 study desk! ${nameAsk} ${resumePhrase} Greet them warmly in ${cfg.languageLabel || 'Bengali + English'}, briefly mention we are ready to learn ${cfg.subjectName || 'Amar Ganit'} — ${cfg.chapterTitle || 'Chapter 1'}, and ask if they are ready to start the first key idea!`,
-                  },
-                ],
-              },
-            ],
-            turnComplete: true,
-          });
+          // Only greet on fresh user wake-up (skip repeating greeting on silent background reconnect!)
+          if (!cfg.skipGreeting) {
+            const greetName = cfg.studentName ? ` ${cfg.studentName}` : '';
+            const resumePhrase = cfg.resumingFromPrevious
+              ? `They are returning to continue right where they left off in Routine Day #${cfg.routineCycle || 1} (${cfg.routineProgressLabel || ''}). Mention gently that we are picking up right from where we stopped last time!`
+              : `We are starting ${cfg.routineProgressLabel || 'Routine Day #1'}.`;
+            const nameAsk = cfg.studentName
+              ? `Address them warmly by their real name "${cfg.studentName}" (NEVER say "সোনা"!).`
+              : 'Politely ask their name once so you can always call them by name (NEVER say "সোনা"!).';
+
+            liveSession.sendClientContent({
+              turns: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text: `The student${greetName} just opened their Class 5 study desk! ${nameAsk} ${resumePhrase} Greet them warmly in ${cfg.languageLabel || 'Bengali + English'}, briefly mention we are ready to learn ${cfg.subjectName || 'Amar Ganit'} — ${cfg.chapterTitle || 'Chapter 1'}, and ask if they are ready to start the first key idea!`,
+                    },
+                  ],
+                },
+              ],
+              turnComplete: true,
+            });
+          }
         } catch (err) {
+          if (isClosed || mySeq !== sessionSeq) return;
           const { message } = getErrorStatusAndMessage(err);
           safeSend({ type: 'error', message });
         }

@@ -19,6 +19,7 @@ export interface LiveSessionConfig {
   routineProgressLabel?: string;
   nextRoutineStepLabel?: string;
   resumingFromPrevious?: boolean;
+  skipGreeting?: boolean;
   completedChapters: string[];
   memoryNotes: string[];
   timeOfDay: string;
@@ -30,6 +31,10 @@ interface UseGeminiLiveTutorCallbacks {
   onVisualsReceived: (visuals: VisualReference[], query?: string) => void;
   onMemoryUpdate: (studentName: string, memoryNote: string) => void;
   onChapterDone: (summary: string) => void;
+}
+
+interface WakeLockSentinelLike {
+  release: () => Promise<void>;
 }
 
 function downsampleTo16k(buffer: Float32Array, inputRate: number): Float32Array {
@@ -92,6 +97,7 @@ function pcm16Base64ToFloat32(base64: string): Float32Array<ArrayBuffer> {
 
 export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
   const [status, setStatus] = useState<LiveConnectionState>('idle');
+  const [isReconnecting, setIsReconnecting] = useState(false);
   const [isTutorSpeaking, setIsTutorSpeaking] = useState(false);
   const [isMicMuted, setIsMicMuted] = useState(false);
   const [micAvailable, setMicAvailable] = useState(true);
@@ -101,6 +107,11 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
   const wsRef = useRef<WebSocket | null>(null);
   const heartbeatRef = useRef<number | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const healthyTimerRef = useRef<number | null>(null);
+  const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
+
+  // Generation counter guarantees stale sockets NEVER interfere with newer sessions or cause ON/OFF loops
+  const connectGenRef = useRef<number>(0);
   const intentionalDisconnectRef = useRef<boolean>(false);
   const reconnectAttemptsRef = useRef<number>(0);
   const lastConfigRef = useRef<LiveSessionConfig | null>(null);
@@ -120,7 +131,6 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
   const lastAudioLevelRef = useRef<number>(0);
   const callbacksRef = useRef(callbacks);
 
-  // Live streaming transcript buffers for the current turn
   const userTurnBufferRef = useRef('');
   const tutorTurnBufferRef = useRef('');
 
@@ -131,6 +141,26 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
   useEffect(() => {
     isMicMutedRef.current = isMicMuted;
   }, [isMicMuted]);
+
+  const releaseWakeLock = useCallback(() => {
+    if (wakeLockRef.current) {
+      wakeLockRef.current.release().catch(() => {});
+      wakeLockRef.current = null;
+    }
+  }, []);
+
+  const acquireWakeLock = useCallback(async () => {
+    try {
+      const nav = navigator as Navigator & {
+        wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
+      };
+      if (nav.wakeLock && document.visibilityState === 'visible') {
+        wakeLockRef.current = await nav.wakeLock.request('screen');
+      }
+    } catch {
+      // Wake Lock optional on unsupported browsers
+    }
+  }, []);
 
   const emitAudioLevelThrottled = useCallback((nextVal: number, force = false) => {
     const now = performance.now();
@@ -165,14 +195,23 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
 
   const teardownConnection = useCallback(
     (isIntentional: boolean) => {
+      connectGenRef.current += 1;
+
       if (isIntentional) {
         intentionalDisconnectRef.current = true;
         reconnectAttemptsRef.current = 0;
+        setIsReconnecting(false);
+        releaseWakeLock();
       }
 
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
+      }
+
+      if (healthyTimerRef.current !== null) {
+        window.clearTimeout(healthyTimerRef.current);
+        healthyTimerRef.current = null;
       }
 
       if (heartbeatRef.current !== null) {
@@ -209,6 +248,8 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
 
       if (wsRef.current) {
         try {
+          wsRef.current.onopen = null;
+          wsRef.current.onmessage = null;
           wsRef.current.onclose = null;
           wsRef.current.onerror = null;
           wsRef.current.close();
@@ -221,12 +262,13 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
       userTurnBufferRef.current = '';
       tutorTurnBufferRef.current = '';
     },
-    [stopQueuedOutputAudio]
+    [stopQueuedOutputAudio, releaseWakeLock]
   );
 
   const disconnect = useCallback(() => {
     teardownConnection(true);
     setStatus('idle');
+    setIsReconnecting(false);
     setIsTutorSpeaking(false);
     emitAudioLevelThrottled(0, true);
   }, [teardownConnection, emitAudioLevelThrottled]);
@@ -249,7 +291,6 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
       const float32 = pcm16Base64ToFloat32(base64Pcm);
       if (float32.length === 0) return;
 
-      // Compute chunk RMS for smooth avatar lip-sync (throttled to avoid React tree thrashing)
       let sum = 0;
       for (let i = 0; i < float32.length; i += 8) {
         sum += float32[i] * float32[i];
@@ -265,11 +306,9 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
       source.connect(ctx.destination);
 
       const now = ctx.currentTime;
-      // 65ms initial jitter buffer prevents network micro-gaps/clicks; subsequent chunks chain gaplessly
       const startAt =
         nextStartTimeRef.current <= now + 0.008 ? now + 0.065 : nextStartTimeRef.current;
       nextStartTimeRef.current = startAt + audioBuffer.duration;
-      // Hold anti-echo tail 420ms past last scheduled output sample
       tutorSpeakingUntilRef.current = nextStartTimeRef.current + 0.42;
 
       activeSourcesRef.current.add(source);
@@ -292,13 +331,64 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
     [emitAudioLevelThrottled]
   );
 
+  // Forward ref to break circular dependency between connectInternal and scheduleReconnect
+  const connectInternalRef = useRef<
+    (config: LiveSessionConfig, isAutoReconnect: boolean) => Promise<boolean>
+  >(async () => false);
+
+  const scheduleReconnect = useCallback(
+    (fatal = false, fallbackVoice = false) => {
+      // Never auto-reconnect if user intentionally paused, app is backgrounded, or fatal error occurred
+      if (intentionalDisconnectRef.current || fatal || document.hidden) {
+        setIsReconnecting(false);
+        setStatus('idle');
+        releaseWakeLock();
+        return;
+      }
+
+      // Deduplicate: if a reconnect is already scheduled, don't stack another one!
+      if (reconnectTimerRef.current !== null) return;
+
+      const cfg = lastConfigRef.current;
+      if (!cfg || reconnectAttemptsRef.current >= 2) {
+        setIsReconnecting(false);
+        setLiveError('Live voice paused to save stability. Tap Wake Up Aalo whenever ready.');
+        setStatus('idle');
+        releaseWakeLock();
+        return;
+      }
+
+      reconnectAttemptsRef.current += 1;
+      const attempt = reconnectAttemptsRef.current;
+      const delayMs = attempt === 1 ? 1800 : 4200;
+      setIsReconnecting(true);
+
+      const nextCfg: LiveSessionConfig = {
+        ...cfg,
+        voiceName: fallbackVoice ? 'Kore' : cfg.voiceName,
+        skipGreeting: true,
+      };
+
+      reconnectTimerRef.current = window.setTimeout(() => {
+        reconnectTimerRef.current = null;
+        if (!intentionalDisconnectRef.current && !document.hidden) {
+          connectInternalRef.current(nextCfg, true);
+        }
+      }, delayMs);
+    },
+    [releaseWakeLock]
+  );
+
   const connectInternal = useCallback(
     async (config: LiveSessionConfig, isAutoReconnect: boolean): Promise<boolean> => {
       teardownConnection(false);
+      const myGen = connectGenRef.current;
+
       intentionalDisconnectRef.current = false;
       lastConfigRef.current = config;
       if (!isAutoReconnect) {
         reconnectAttemptsRef.current = 0;
+        setIsReconnecting(false);
       }
 
       setLiveError(null);
@@ -309,14 +399,16 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
-        // 24kHz Output Context for native Gemini Live audio playback
         const outputCtx = new AudioContextClass({ sampleRate: 24000 });
         if (outputCtx.state === 'suspended') {
-          await outputCtx.resume();
+          await outputCtx.resume().catch(() => {});
+        }
+        if (myGen !== connectGenRef.current) {
+          outputCtx.close().catch(() => {});
+          return false;
         }
         outputCtxRef.current = outputCtx;
 
-        // Request microphone with echo cancellation + noise suppression
         let micStream: MediaStream | null = null;
         try {
           micStream = await navigator.mediaDevices.getUserMedia({
@@ -327,6 +419,10 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
               channelCount: 1,
             },
           });
+          if (myGen !== connectGenRef.current) {
+            micStream.getTracks().forEach((t) => t.stop());
+            return false;
+          }
           micStreamRef.current = micStream;
           setMicAvailable(true);
         } catch {
@@ -338,10 +434,10 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
         wsRef.current = ws;
 
         ws.onopen = () => {
+          if (myGen !== connectGenRef.current) return;
           ws.send(JSON.stringify({ type: 'start', config }));
-          // Keep WebSocket alive across reverse proxies every 25s
           heartbeatRef.current = window.setInterval(() => {
-            if (ws.readyState === WebSocket.OPEN) {
+            if (myGen === connectGenRef.current && ws.readyState === WebSocket.OPEN) {
               try {
                 ws.send(JSON.stringify({ type: 'ping' }));
               } catch {
@@ -352,6 +448,7 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
         };
 
         ws.onmessage = (event) => {
+          if (myGen !== connectGenRef.current) return;
           let msg: {
             type?: string;
             audio?: string;
@@ -362,6 +459,8 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
             memoryNote?: string;
             summary?: string;
             message?: string;
+            code?: number;
+            fatal?: boolean;
           };
           try {
             msg = JSON.parse(event.data as string);
@@ -372,9 +471,21 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
           if (msg.type === 'pong') return;
 
           if (msg.type === 'ready') {
-            reconnectAttemptsRef.current = 0;
+            setIsReconnecting(false);
             setStatus('live');
-            // Start streaming 16kHz PCM mic audio once Gemini Live is ready
+            acquireWakeLock();
+
+            // ONLY reset reconnect attempts after 20 seconds of rock-solid connection!
+            // This guarantees an instant close can NEVER trigger an endless ON/OFF loop!
+            if (healthyTimerRef.current !== null) {
+              window.clearTimeout(healthyTimerRef.current);
+            }
+            healthyTimerRef.current = window.setTimeout(() => {
+              if (myGen === connectGenRef.current) {
+                reconnectAttemptsRef.current = 0;
+              }
+            }, 20000);
+
             if (micStream && !processorRef.current) {
               try {
                 const inputCtx = new AudioContextClass({ sampleRate: 16000 });
@@ -387,7 +498,6 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
                 const processor = inputCtx.createScriptProcessor(4096, 1, 1);
                 processorRef.current = processor;
 
-                // Silent sink keeps onaudioprocess active in all browsers without local feedback
                 const silentGain = inputCtx.createGain();
                 silentGain.gain.value = 0;
                 source.connect(processor);
@@ -395,6 +505,7 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
                 silentGain.connect(inputCtx.destination);
 
                 processor.onaudioprocess = (ev) => {
+                  if (myGen !== connectGenRef.current) return;
                   if (isMicMutedRef.current) return;
                   if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
@@ -408,10 +519,6 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
                     isTutorSpeakingRef.current ||
                     (outCtx !== null && outCtx.currentTime < tutorSpeakingUntilRef.current);
 
-                  // Anti-echo self-interruption guard:
-                  // While Aalo is speaking (plus 420ms acoustic tail), suppress leaked speaker echo
-                  // so Aalo is never cut off mid-sentence. If the child speaks up clearly near the mic
-                  // for 2+ consecutive frames (rms > 0.085), allow intentional barge-in!
                   if (inEchoTail) {
                     if (rms > 0.085) {
                       bargeInFramesRef.current += 1;
@@ -500,66 +607,107 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
           }
 
           if (msg.type === 'error') {
-            setLiveError(msg.message || 'Live Tutor connection hiccuped. Tap to reconnect.');
+            setIsReconnecting(false);
+            setLiveError(msg.message || 'Live Tutor paused. Tap Reconnect to continue.');
             setStatus('error');
+            releaseWakeLock();
             return;
           }
 
           if (msg.type === 'closed') {
-            if (
-              !intentionalDisconnectRef.current &&
-              lastConfigRef.current &&
-              reconnectAttemptsRef.current < 2
-            ) {
-              reconnectAttemptsRef.current += 1;
-              const cfg = lastConfigRef.current;
-              reconnectTimerRef.current = window.setTimeout(() => {
-                connectInternal(cfg, true);
-              }, 900);
+            if (msg.fatal) {
+              // If a custom voice failed with 1007/1008, retry once cleanly with Kore; never loop!
+              if (config.voiceName !== 'Kore' && reconnectAttemptsRef.current === 0) {
+                scheduleReconnect(false, true);
+              } else {
+                setIsReconnecting(false);
+                setLiveError('Live voice paused. Tap Reconnect to resume.');
+                setStatus('idle');
+                releaseWakeLock();
+              }
             } else {
-              setStatus('idle');
+              scheduleReconnect(false, false);
             }
           }
         };
 
         ws.onerror = () => {
+          if (myGen !== connectGenRef.current) return;
           if (!intentionalDisconnectRef.current) {
-            setLiveError('Could not connect to Live Tutor. Please tap Wake Up Aalo again.');
+            setIsReconnecting(false);
+            setLiveError('Could not connect to Live Tutor. Tap Reconnect to try again.');
             setStatus('error');
+            releaseWakeLock();
           }
         };
 
         ws.onclose = () => {
+          if (myGen !== connectGenRef.current) return;
           if (heartbeatRef.current !== null) {
             window.clearInterval(heartbeatRef.current);
             heartbeatRef.current = null;
           }
-          if (
-            !intentionalDisconnectRef.current &&
-            lastConfigRef.current &&
-            reconnectAttemptsRef.current < 2
-          ) {
-            reconnectAttemptsRef.current += 1;
-            const cfg = lastConfigRef.current;
-            reconnectTimerRef.current = window.setTimeout(() => {
-              connectInternal(cfg, true);
-            }, 900);
-          } else {
-            setStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
+          if (healthyTimerRef.current !== null) {
+            window.clearTimeout(healthyTimerRef.current);
+            healthyTimerRef.current = null;
           }
+          scheduleReconnect(false, false);
         };
 
         return true;
       } catch (err) {
+        if (myGen !== connectGenRef.current) return false;
+        setIsReconnecting(false);
         setLiveError(
           err instanceof Error ? err.message : 'Tap once to wake up Aalo Live Tutor.'
         );
         setStatus('error');
+        releaseWakeLock();
         return false;
       }
     },
-    [teardownConnection, scheduleOutputPcmChunk, stopQueuedOutputAudio, emitAudioLevelThrottled]
+    [
+      teardownConnection,
+      scheduleOutputPcmChunk,
+      stopQueuedOutputAudio,
+      emitAudioLevelThrottled,
+      acquireWakeLock,
+      releaseWakeLock,
+      scheduleReconnect,
+    ]
   );
+
+  useEffect(() => {
+    connectInternalRef.current = connectInternal;
+  }, [connectInternal]);
+
+  // Handle installed mobile/PWA foreground & background transitions cleanly without ON/OFF flapping!
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        if (outputCtxRef.current?.state === 'suspended') {
+          outputCtxRef.current.resume().catch(() => {});
+        }
+        if (inputCtxRef.current?.state === 'suspended') {
+          inputCtxRef.current.resume().catch(() => {});
+        }
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          acquireWakeLock();
+        }
+      } else {
+        // Cancel any pending reconnect timer while app is in background
+        if (reconnectTimerRef.current !== null) {
+          window.clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+          setIsReconnecting(false);
+        }
+        releaseWakeLock();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [acquireWakeLock, releaseWakeLock]);
 
   const connect = useCallback(
     async (config: LiveSessionConfig): Promise<boolean> => connectInternal(config, false),
@@ -602,6 +750,7 @@ export function useGeminiLiveTutor(callbacks: UseGeminiLiveTutorCallbacks) {
     status,
     isLive: status === 'live',
     isConnecting: status === 'connecting',
+    isReconnecting,
     isTutorSpeaking,
     isMicMuted,
     micAvailable,
